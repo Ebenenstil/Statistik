@@ -3,6 +3,9 @@ import sys
 import PyPDF2
 import re
 import datetime
+import email
+import email.policy
+import tempfile
 
 
 if getattr(sys, 'frozen', False):
@@ -78,16 +81,62 @@ def log(message):
         log_file.write(message + '\n')
 
 
+def extract_pdfs_from_eml(eml_path, target_dir):
+    """Extrahiert alle PDF-Anhänge einer EML-Datei nach target_dir und gibt deren Pfade zurück."""
+    with open(eml_path, 'rb') as f:
+        msg = email.message_from_binary_file(f, policy=email.policy.default)
+
+    pdf_paths = []
+    for index, part in enumerate(msg.walk()):
+        if part.is_multipart():
+            continue
+        filename = part.get_filename()
+        is_pdf = part.get_content_type() == 'application/pdf' or (
+            filename and filename.lower().endswith('.pdf')
+        )
+        if not is_pdf:
+            continue
+
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+
+        # Dateiname absichern (keine Pfadanteile) und Kollisionen vermeiden
+        safe_name = os.path.basename(filename) if filename else f"anhang_{index}.pdf"
+        if not safe_name.lower().endswith('.pdf'):
+            safe_name += '.pdf'
+        pdf_path = os.path.join(target_dir, f"{index}_{safe_name}")
+        with open(pdf_path, 'wb') as out:
+            out.write(payload)
+        pdf_paths.append(pdf_path)
+
+    return pdf_paths
+
+
+def process_single_pdf(pdf_path, name, display_name, txt_path):
+    """Verarbeitet eine PDF und schreibt das Ergebnis. Gibt True bei Erfolg zurück."""
+    matrix = pdf_to_matrix(pdf_path)
+    schueler_analyse = extract_schueler_analyse(matrix)
+    aggregated_data = aggregate_schueler_data(schueler_analyse)
+    if not aggregated_data:
+        log(f"{display_name}: keine Schülerzahlen gefunden.")
+        return False
+    append_to_ergebnis(name, aggregated_data, txt_path)
+    log(f"{display_name} erfolgreich verarbeitet.")
+    return True
+
+
 def process_pdfs_in_folder(folder_path):
     if not os.path.isdir(folder_path):
         print(f"Eingabeordner nicht gefunden: {folder_path}")
         log(f"Eingabeordner nicht gefunden: {folder_path}")
         return
 
-    pdf_files = [f for _, _, files in os.walk(folder_path) for f in files if f.endswith('.pdf')]
-    if not pdf_files:
-        print(f"Keine PDFs gefunden in: {folder_path}")
-        log(f"Keine PDFs gefunden in: {folder_path}")
+    extensions = ('.pdf', '.eml')
+    input_files = [f for _, _, files in os.walk(folder_path) for f in files if f.lower().endswith(extensions)]
+    if not input_files:
+        print(f"Keine PDF- oder EML-Dateien gefunden in: {folder_path}")
+        log(f"Keine PDF- oder EML-Dateien gefunden in: {folder_path}")
         return
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -97,24 +146,45 @@ def process_pdfs_in_folder(folder_path):
 
     for dirpath, _, filenames in os.walk(folder_path):
         for filename in filenames:
-            if filename.endswith('.pdf'):
-                pdf_path = os.path.join(dirpath, filename)
-                print(f"Verarbeite PDF: {pdf_path}")
-                name = os.path.splitext(filename)[0]
+            lower = filename.lower()
+            file_path = os.path.join(dirpath, filename)
+            name = os.path.splitext(filename)[0]
+
+            if lower.endswith('.pdf'):
+                print(f"Verarbeite PDF: {file_path}")
                 try:
-                    matrix = pdf_to_matrix(pdf_path)
-                    schueler_analyse = extract_schueler_analyse(matrix)
-                    aggregated_data = aggregate_schueler_data(schueler_analyse)
-                    if not aggregated_data:
+                    if process_single_pdf(file_path, name, filename, txt_path):
+                        count += 1
+                    else:
                         fehler.append(name)
-                        log(f"{filename}: keine Schülerzahlen gefunden.")
-                        continue
-                    append_to_ergebnis(name, aggregated_data, txt_path)
-                    log(f"{filename} erfolgreich verarbeitet.")
-                    count += 1
                 except Exception as e:
                     fehler.append(name)
                     log(f"Fehler beim Verarbeiten von {filename}: {e}")
+
+            elif lower.endswith('.eml'):
+                print(f"Verarbeite EML: {file_path}")
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        pdf_paths = extract_pdfs_from_eml(file_path, tmp_dir)
+                        if not pdf_paths:
+                            fehler.append(name)
+                            log(f"{filename}: keine PDF-Anhänge gefunden.")
+                            continue
+                        for pdf_path in pdf_paths:
+                            anhang = os.path.basename(pdf_path).split('_', 1)[1]
+                            pdf_name = name if len(pdf_paths) == 1 else f"{name} ({os.path.splitext(anhang)[0]})"
+                            display_name = f"{filename} -> {anhang}"
+                            try:
+                                if process_single_pdf(pdf_path, pdf_name, display_name, txt_path):
+                                    count += 1
+                                else:
+                                    fehler.append(pdf_name)
+                            except Exception as e:
+                                fehler.append(pdf_name)
+                                log(f"Fehler beim Verarbeiten von {display_name}: {e}")
+                except Exception as e:
+                    fehler.append(name)
+                    log(f"Fehler beim Lesen von {filename}: {e}")
 
     with open(txt_path, 'a', encoding='utf-8') as f:
         if fehler:
