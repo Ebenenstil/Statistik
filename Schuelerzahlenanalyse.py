@@ -42,6 +42,9 @@ def extract_schueler_analyse(matrix):
             w_index = next((i for i, v in enumerate(next_row) if v == 'w'), None)
             w_value = next_row[w_index + 1] if w_index is not None and w_index + 1 < len(next_row) else None
 
+            if len(target_row) < 3 or (z_value is None and w_value is None):
+                continue
+
             schueler_analyse.append([target_row[1], target_row[2], z_value, w_value])
 
     return schueler_analyse
@@ -113,17 +116,76 @@ def extract_pdfs_from_eml(eml_path, target_dir):
     return pdf_paths
 
 
-def process_single_pdf(pdf_path, name, display_name, txt_path):
-    """Verarbeitet eine PDF und schreibt das Ergebnis. Gibt True bei Erfolg zurück."""
+def analyse_pdf(pdf_path):
+    """Liest eine PDF und gibt die aggregierten Schülerzahlen zurück (leer, wenn keine gefunden)."""
     matrix = pdf_to_matrix(pdf_path)
     schueler_analyse = extract_schueler_analyse(matrix)
-    aggregated_data = aggregate_schueler_data(schueler_analyse)
-    if not aggregated_data:
-        log(f"{display_name}: keine Schülerzahlen gefunden.")
-        return False
-    append_to_ergebnis(name, aggregated_data, txt_path)
-    log(f"{display_name} erfolgreich verarbeitet.")
-    return True
+    return aggregate_schueler_data(schueler_analyse)
+
+
+def collect_school_files(folder_path):
+    """Ordnet alle PDF/EML-Dateien ihrer Schule zu.
+
+    Die Schule ist der erste Unterordner von folder_path. Dateien, die direkt
+    in folder_path liegen, werden nach ihrem Dateinamen benannt.
+    """
+    schools = {}
+    for dirpath, dirnames, filenames in os.walk(folder_path):
+        dirnames.sort()
+        rel = os.path.relpath(dirpath, folder_path)
+        for filename in sorted(filenames):
+            if not filename.lower().endswith(('.pdf', '.eml')):
+                continue
+            if rel == os.curdir:
+                school = os.path.splitext(filename)[0]
+            else:
+                school = rel.split(os.sep)[0]
+            schools.setdefault(school, []).append(os.path.join(dirpath, filename))
+    return schools
+
+
+def analyse_school(school, files):
+    """Wertet alle Dateien einer Schule aus.
+
+    Gibt eine Liste von (Quelle, Daten) zurück, ohne doppelte Datensätze.
+    PDFs ohne Schülerzahlen (z.B. andere Formulare wie SCD011/UVD223) werden
+    nur protokolliert, nicht als Fehler gezählt.
+    """
+    results = []
+
+    def add(source, pdf_path):
+        try:
+            data = analyse_pdf(pdf_path)
+        except Exception as e:
+            log(f"[{school}] Fehler beim Lesen von {source}: {e}")
+            return
+        if not data:
+            log(f"[{school}] {source}: keine Schülerzahlen (wird ignoriert).")
+            return
+        if any(existing == data for _, existing in results):
+            log(f"[{school}] {source}: identisch mit bereits gelesenen Daten (Duplikat).")
+            return
+        results.append((source, data))
+        log(f"[{school}] {source} erfolgreich verarbeitet.")
+
+    for file_path in files:
+        filename = os.path.basename(file_path)
+        print(f"Verarbeite [{school}]: {filename}")
+        if filename.lower().endswith('.pdf'):
+            add(filename, file_path)
+        else:
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    pdf_paths = extract_pdfs_from_eml(file_path, tmp_dir)
+                    if not pdf_paths:
+                        log(f"[{school}] {filename}: keine PDF-Anhänge gefunden.")
+                    for pdf_path in pdf_paths:
+                        anhang = os.path.basename(pdf_path).split('_', 1)[1]
+                        add(f"{filename} -> {anhang}", pdf_path)
+            except Exception as e:
+                log(f"[{school}] Fehler beim Lesen von {filename}: {e}")
+
+    return results
 
 
 def process_pdfs_in_folder(folder_path):
@@ -132,9 +194,8 @@ def process_pdfs_in_folder(folder_path):
         log(f"Eingabeordner nicht gefunden: {folder_path}")
         return
 
-    extensions = ('.pdf', '.eml')
-    input_files = [f for _, _, files in os.walk(folder_path) for f in files if f.lower().endswith(extensions)]
-    if not input_files:
+    schools = collect_school_files(folder_path)
+    if not schools:
         print(f"Keine PDF- oder EML-Dateien gefunden in: {folder_path}")
         log(f"Keine PDF- oder EML-Dateien gefunden in: {folder_path}")
         return
@@ -143,53 +204,30 @@ def process_pdfs_in_folder(folder_path):
     txt_path = os.path.join(ergebnis_folder, f"Ergebnis_{timestamp}.txt")
     count = 0
     fehler = []
+    mehrdeutig = []
 
-    for dirpath, _, filenames in os.walk(folder_path):
-        for filename in filenames:
-            lower = filename.lower()
-            file_path = os.path.join(dirpath, filename)
-            name = os.path.splitext(filename)[0]
-
-            if lower.endswith('.pdf'):
-                print(f"Verarbeite PDF: {file_path}")
-                try:
-                    if process_single_pdf(file_path, name, filename, txt_path):
-                        count += 1
-                    else:
-                        fehler.append(name)
-                except Exception as e:
-                    fehler.append(name)
-                    log(f"Fehler beim Verarbeiten von {filename}: {e}")
-
-            elif lower.endswith('.eml'):
-                print(f"Verarbeite EML: {file_path}")
-                try:
-                    with tempfile.TemporaryDirectory() as tmp_dir:
-                        pdf_paths = extract_pdfs_from_eml(file_path, tmp_dir)
-                        if not pdf_paths:
-                            fehler.append(name)
-                            log(f"{filename}: keine PDF-Anhänge gefunden.")
-                            continue
-                        for pdf_path in pdf_paths:
-                            anhang = os.path.basename(pdf_path).split('_', 1)[1]
-                            pdf_name = name if len(pdf_paths) == 1 else f"{name} ({os.path.splitext(anhang)[0]})"
-                            display_name = f"{filename} -> {anhang}"
-                            try:
-                                if process_single_pdf(pdf_path, pdf_name, display_name, txt_path):
-                                    count += 1
-                                else:
-                                    fehler.append(pdf_name)
-                            except Exception as e:
-                                fehler.append(pdf_name)
-                                log(f"Fehler beim Verarbeiten von {display_name}: {e}")
-                except Exception as e:
-                    fehler.append(name)
-                    log(f"Fehler beim Lesen von {filename}: {e}")
+    for school in sorted(schools):
+        results = analyse_school(school, schools[school])
+        if not results:
+            fehler.append(school)
+            continue
+        count += 1
+        if len(results) == 1:
+            append_to_ergebnis(school, results[0][1], txt_path)
+        else:
+            # Unterschiedliche Datensätze für dieselbe Schule: alle ausgeben, zur Prüfung markieren
+            mehrdeutig.append(school)
+            for source, data in results:
+                append_to_ergebnis(f"{school} [PRÜFEN - Quelle: {source}]", data, txt_path)
 
     with open(txt_path, 'a', encoding='utf-8') as f:
+        if mehrdeutig:
+            f.write(f"Bitte prüfen (mehrere unterschiedliche Datensätze): {', '.join(mehrdeutig)}\n")
         if fehler:
-            f.write(f"Fehler bei Schule: {', '.join(fehler)}\n")
+            f.write(f"Fehler bei Schule (keine Schülerzahlen gefunden): {', '.join(fehler)}\n")
         f.write(f"Eingelesene Schulen: {count}\n")
+
+    print(f"\nFertig. Ergebnis: {txt_path}")
 
 
 if __name__ == "__main__":
