@@ -7,6 +7,10 @@ import email
 import email.policy
 import tempfile
 
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.worksheet.hyperlink import Hyperlink
+
 
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -188,6 +192,84 @@ def analyse_school(school, files):
     return results
 
 
+HEADER_FONT = Font(bold=True, color="FFFFFF")
+HEADER_FILL = PatternFill("solid", fgColor="4472C4")
+SUM_FONT = Font(bold=True)
+
+
+def _sheet_title(name, used):
+    """Erzeugt einen gültigen, eindeutigen Excel-Blattnamen (max. 31 Zeichen)."""
+    for ch in '[]:*?/\\':
+        name = name.replace(ch, '-')
+    name = name.strip("' ") or "Schule"
+    base = name[:31]
+    title, n = base, 2
+    while title.lower() in used:
+        suffix = f" ({n})"
+        title = base[:31 - len(suffix)] + suffix
+        n += 1
+    used.add(title.lower())
+    return title
+
+
+def _write_header(ws, headers):
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(horizontal="center")
+    ws.freeze_panes = "A2"
+
+
+def write_excel(entries, fehler, xlsx_path):
+    """entries: Liste von (Schulname, Hinweis, Daten). Schreibt Übersicht + ein Blatt pro Schule."""
+    wb = Workbook()
+    overview = wb.active
+    overview.title = "Übersicht"
+    _write_header(overview, ["Schule", "Schüler*innen gesamt", "davon weiblich", "Hinweis"])
+    used = {"übersicht"}
+
+    total_all = total_w = 0
+    pruefen = False
+    for school, hinweis, data in entries:
+        gesamt = sum(row[2] for row in data)
+        weiblich = sum(row[3] for row in data)
+        if hinweis:
+            # Unklare Datensätze nicht in die Gesamtsumme einrechnen (sonst doppelt gezählt)
+            pruefen = True
+        else:
+            total_all += gesamt
+            total_w += weiblich
+
+        ws = wb.create_sheet(_sheet_title(school, used))
+        _write_header(ws, ["Jahrgang", "Klasse", "Gesamt", "Weiblich"])
+        for row in data:
+            ws.append(row)
+        ws.append(["Summe", "", gesamt, weiblich])
+        for cell in ws[ws.max_row]:
+            cell.font = SUM_FONT
+        for col, width in zip("ABCD", (12, 10, 10, 10)):
+            ws.column_dimensions[col].width = width
+
+        overview.append([school, gesamt, weiblich, hinweis])
+        # Schulname in der Übersicht verlinkt auf das Datenblatt
+        link_cell = overview.cell(row=overview.max_row, column=1)
+        link_cell.hyperlink = Hyperlink(ref=link_cell.coordinate, location=f"'{ws.title}'!A1")
+        link_cell.font = Font(color="0563C1", underline="single")
+
+    for school in fehler:
+        overview.append([school, None, None, "keine Schülerzahlen gefunden"])
+
+    overview.append(["Summe aller Schulen", total_all, total_w,
+                     "ohne Einträge mit PRÜFEN" if pruefen else ""])
+    for cell in overview[overview.max_row]:
+        cell.font = SUM_FONT
+    for col, width in zip("ABCD", (40, 22, 16, 50)):
+        overview.column_dimensions[col].width = width
+
+    wb.save(xlsx_path)
+
+
 def process_pdfs_in_folder(folder_path):
     if not os.path.isdir(folder_path):
         print(f"Eingabeordner nicht gefunden: {folder_path}")
@@ -202,9 +284,11 @@ def process_pdfs_in_folder(folder_path):
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     txt_path = os.path.join(ergebnis_folder, f"Ergebnis_{timestamp}.txt")
+    xlsx_path = os.path.join(ergebnis_folder, f"Ergebnis_{timestamp}.xlsx")
     count = 0
     fehler = []
     mehrdeutig = []
+    excel_entries = []
 
     for school in sorted(schools):
         results = analyse_school(school, schools[school])
@@ -214,11 +298,13 @@ def process_pdfs_in_folder(folder_path):
         count += 1
         if len(results) == 1:
             append_to_ergebnis(school, results[0][1], txt_path)
+            excel_entries.append((school, "", results[0][1]))
         else:
             # Unterschiedliche Datensätze für dieselbe Schule: alle ausgeben, zur Prüfung markieren
             mehrdeutig.append(school)
             for source, data in results:
                 append_to_ergebnis(f"{school} [PRÜFEN - Quelle: {source}]", data, txt_path)
+                excel_entries.append((school, f"PRÜFEN - mehrere Datensätze, Quelle: {source}", data))
 
     with open(txt_path, 'a', encoding='utf-8') as f:
         if mehrdeutig:
@@ -226,6 +312,13 @@ def process_pdfs_in_folder(folder_path):
         if fehler:
             f.write(f"Fehler bei Schule (keine Schülerzahlen gefunden): {', '.join(fehler)}\n")
         f.write(f"Eingelesene Schulen: {count}\n")
+
+    try:
+        write_excel(excel_entries, fehler, xlsx_path)
+        print(f"Excel: {xlsx_path}")
+    except Exception as e:
+        print(f"Excel-Datei konnte nicht erstellt werden: {e}")
+        log(f"Excel-Datei konnte nicht erstellt werden: {e}")
 
     print(f"\nFertig. Ergebnis: {txt_path}")
 
