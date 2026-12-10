@@ -121,10 +121,40 @@ def extract_pdfs_from_eml(eml_path, target_dir):
 
 
 def analyse_pdf(pdf_path):
-    """Liest eine PDF und gibt die aggregierten Schülerzahlen zurück (leer, wenn keine gefunden)."""
+    """Liest eine PDF und gibt (KLD323-Daten, Matrix) zurück. Daten sind leer, wenn keine gefunden."""
     matrix = pdf_to_matrix(pdf_path)
     schueler_analyse = extract_schueler_analyse(matrix)
-    return aggregate_schueler_data(schueler_analyse)
+    return aggregate_schueler_data(schueler_analyse), matrix
+
+
+SCD011_HINWEIS = "aus SCD011 ermittelt, ohne Klassenaufteilung"
+
+
+def extract_scd011(matrix, warn=None):
+    """Liest die Schülerzahlen pro Jahrgang aus einer SCD011 (Religionszugehörigkeiten).
+
+    Jede Datenzeile der Haupttabelle besteht aus dem Jahrgang und 12 Paaren (z, w):
+    10 Religionsspalten, dann "Insgesamt" und "Laut KLD". Verwendet wird "Insgesamt".
+    Die Tabelle endet bei "Abmeldungen".
+    """
+    start = next((i for i, row in enumerate(matrix) if "Religionszugehörigkeiten" in row), None)
+    if start is None:
+        return []
+
+    data = []
+    for row in matrix[start + 1:]:
+        if row[0] == "Abmeldungen":
+            break
+        if len(row) != 25 or not all(v.isdigit() for v in row[1:]):
+            continue
+        werte = [int(v) for v in row[1:]]
+        gesamt, weiblich = werte[20], werte[21]
+        laut_kld = (werte[22], werte[23])
+        if warn and (gesamt, weiblich) != laut_kld:
+            warn(f"Jahrgang {row[0]}: Insgesamt {gesamt}/{weiblich} weicht von "
+                 f"'Laut KLD' {laut_kld[0]}/{laut_kld[1]} ab.")
+        data.append([row[0], "alle", gesamt, weiblich])
+    return data
 
 
 def collect_school_files(folder_path):
@@ -151,20 +181,28 @@ def collect_school_files(folder_path):
 def analyse_school(school, files):
     """Wertet alle Dateien einer Schule aus.
 
-    Gibt eine Liste von (Quelle, Daten) zurück, ohne doppelte Datensätze.
-    PDFs ohne Schülerzahlen (z.B. andere Formulare wie SCD011/UVD223) werden
-    nur protokolliert, nicht als Fehler gezählt.
+    Gibt (Liste von (Quelle, Daten), Hinweis) zurück, ohne doppelte Datensätze.
+    Primär wird KLD323 (Klassenstatistik) ausgewertet. Nur wenn keine KLD323
+    gefunden wird, werden die Jahrgangszahlen aus einer SCD011 verwendet.
+    Andere Formulare werden nur protokolliert, nicht als Fehler gezählt.
     """
     results = []
+    scd011_results = []
 
     def add(source, pdf_path):
         try:
-            data = analyse_pdf(pdf_path)
+            data, matrix = analyse_pdf(pdf_path)
         except Exception as e:
             log(f"[{school}] Fehler beim Lesen von {source}: {e}")
             return
         if not data:
-            log(f"[{school}] {source}: keine Schülerzahlen (wird ignoriert).")
+            scd = extract_scd011(matrix, warn=lambda m: log(f"[{school}] {source}: WARNUNG {m}"))
+            if scd:
+                if not any(existing == scd for _, existing in scd011_results):
+                    scd011_results.append((source, scd))
+                log(f"[{school}] {source}: SCD011 erkannt (wird nur ohne KLD323 verwendet).")
+            else:
+                log(f"[{school}] {source}: keine Schülerzahlen (wird ignoriert).")
             return
         if any(existing == data for _, existing in results):
             log(f"[{school}] {source}: identisch mit bereits gelesenen Daten (Duplikat).")
@@ -189,7 +227,12 @@ def analyse_school(school, files):
             except Exception as e:
                 log(f"[{school}] Fehler beim Lesen von {filename}: {e}")
 
-    return results
+    if results:
+        return results, ""
+    if scd011_results:
+        log(f"[{school}] Keine KLD323 gefunden - verwende Zahlen aus SCD011.")
+        return scd011_results, SCD011_HINWEIS
+    return [], ""
 
 
 HEADER_FONT = Font(bold=True, color="FFFFFF")
@@ -234,7 +277,7 @@ def write_excel(entries, fehler, xlsx_path):
     for school, hinweis, data in entries:
         gesamt = sum(row[2] for row in data)
         weiblich = sum(row[3] for row in data)
-        if hinweis:
+        if hinweis.startswith("PRÜFEN"):
             # Unklare Datensätze nicht in die Gesamtsumme einrechnen (sonst doppelt gezählt)
             pruefen = True
         else:
@@ -291,14 +334,15 @@ def process_pdfs_in_folder(folder_path):
     excel_entries = []
 
     for school in sorted(schools):
-        results = analyse_school(school, schools[school])
+        results, hinweis = analyse_school(school, schools[school])
         if not results:
             fehler.append(school)
             continue
         count += 1
         if len(results) == 1:
-            append_to_ergebnis(school, results[0][1], txt_path)
-            excel_entries.append((school, "", results[0][1]))
+            titel = f"{school} [{hinweis}]" if hinweis else school
+            append_to_ergebnis(titel, results[0][1], txt_path)
+            excel_entries.append((school, hinweis, results[0][1]))
         else:
             # Unterschiedliche Datensätze für dieselbe Schule: alle ausgeben, zur Prüfung markieren
             mehrdeutig.append(school)
